@@ -16,11 +16,14 @@ httpx
 pydantic
 typing-extensions
 pymupdf
+pymupdf4llm
+tokenizers
 rank-bm25
 langgraph
 duckduckgo-search
 flashrank
 fastembed
+sentence-transformers==6.3.0
 langchain-google-genai
 pytesseract
 pillow

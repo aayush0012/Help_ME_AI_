@@ -8,6 +8,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import shutil
+import asyncio
 import traceback
 import re
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Request
@@ -15,17 +16,17 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from langchain_groq import ChatGroq
+from langchain_core.embeddings import Embeddings
 from document_ingestion import (
-    partition_document,
-    chunk_document,
-    process_chunks,
-    create_vectorstore,
+    EMBED_BATCH_SIZE,
+    iter_hierarchical_chunks,
+    iter_processed_chunks,
+    index_documents,
 )
-from hybrid_retrieval import hybrid_retrieve
+from hybrid_retrieval import clear_bm25_cache
 from agent import StudyAgent
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
-from langchain_voyageai import VoyageAIEmbeddings
 from dotenv import load_dotenv
 base_dir = os.path.dirname(os.path.abspath(__file__))
 env_file = os.path.join(base_dir, ".env")
@@ -35,6 +36,8 @@ else:
     load_dotenv()
 
 app = FastAPI()
+# PDF parsing and embedding must not overlap across concurrent uploads.
+_ingestion_slot = asyncio.Lock()
 
 _backend_ready = False
 
@@ -73,11 +76,23 @@ def get_collection_name(session_id):
         return "rag_default"
     return "rag_" + session_id
 
+_local_client = None
+
 def get_qdrant_client():
+    global _local_client
+    local_path = os.getenv("QDRANT_LOCAL_PATH")
+    if local_path:
+        if _local_client is None:
+            _local_client = QdrantClient(path=local_path)
+        return _local_client
     return QdrantClient(
         url=os.getenv("QDRANT_URL"),
         api_key=os.getenv("QDRANT_API_KEY"),
     )
+
+def open_vectorstore(collection_name):
+    return QdrantVectorStore(client=get_qdrant_client(), embedding=get_embeddings(),
+                             collection_name=collection_name)
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
@@ -93,14 +108,14 @@ class CORSOnAllResponses(BaseHTTPMiddleware):
         if request.method == "OPTIONS":
             response = Response(status_code=200)
             response.headers["Access-Control-Allow-Origin"] = "*"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST"
             response.headers["Access-Control-Allow-Headers"] = "*"
             response.headers["Access-Control-Max-Age"] = "3600"
             return response
         
         response = await call_next(request)
         response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET,POST,"
         response.headers["Access-Control-Allow-Headers"] = "*"
         response.headers["Access-Control-Expose-Headers"] = "*"
         return response
@@ -145,44 +160,111 @@ def get_llm():
         )
     api_key = api_key.strip("'\" \t\r\n")
     primary_llm = ChatGroq(
-        model="groq/compound-mini",
+        model="openai/gpt-oss-120b",
         api_key=api_key,
         temperature=0.0,
+        max_tokens=800,
     )
     fallback_llm1 = ChatGroq(
-        model="groq/compound",
+        model="allam-2-7b",
         api_key=api_key,
         temperature=0.0,
+        max_tokens=800,
     )
     fallback_llm2 = ChatGroq(
-        model="qwen/qwen3.6-27b",
+        model="qwen/qwen3.8-27b",
         api_key=api_key,
         temperature=0.0,
+        max_tokens=800,
     )
     fallback_llm3 = ChatGroq(
         model="openai/gpt-oss-20b",
         api_key=api_key,
         temperature=0.0,
+        max_tokens=800,
     )
     return primary_llm.with_fallbacks([fallback_llm1, fallback_llm2, fallback_llm3])
+
+def create_study_agent(vectorstore):
+    """Keep the optional extra search bounded independently of answer generation."""
+    llm = get_llm()
+    rewriter = ChatGroq(
+        model="openai/gpt-oss-20b",
+        api_key=os.environ["GROQ_API_KEY"].strip("'\" \t\r\n"),
+        temperature=0.0,
+        reasoning_effort="low",
+        max_tokens=600,
+        request_timeout=6,
+        max_retries=0,
+    ).bind(response_format={"type": "json_object"})
+    return StudyAgent(vectorstore=vectorstore, llm=llm, rewrite_llm=rewriter)
+
+
+def get_evaluator_llm():
+    """Returns a distinct, independent Groq model (Qwen 27B) as the evaluator / judge
+    to cross-verify groundedness and compute precision/recall/F1 without self-enhancement bias."""
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GROQ_API_KEY environment variable is not set."
+        )
+    api_key = api_key.strip("'\" \t\r\n")
+    eval_model = os.getenv("GROQ_EVAL_MODEL", "qwen/qwen3.8-27b")
+    primary_eval = ChatGroq(
+        model=eval_model,
+        api_key=api_key,
+        temperature=0.0,
+        max_tokens=200,
+    )
+    fallback_eval = ChatGroq(
+        model="openai/gpt-oss-20b",
+        api_key=api_key,
+        temperature=0.0,
+        max_tokens=200,
+    )
+    return primary_eval.with_fallbacks([fallback_eval])
+
+class LocalEmbeddings(Embeddings):
+    """Keep the FastEmbed query/document encodings with a bounded ONNX footprint."""
+    def __init__(self, model_name: str):
+        from fastembed import TextEmbedding
+        self.model_name = model_name
+        self.threads = 1
+        self.batch_size = EMBED_BATCH_SIZE
+        self.model = TextEmbedding(
+            model_name=model_name, max_length=512, threads=self.threads,
+            # Release temporary buffers after inference instead of keeping a
+            # high-water allocation from the longest batch for every request.
+            enable_cpu_mem_arena=False,
+        )
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [v.tolist() for v in self.model.embed(texts, batch_size=self.batch_size)]
+
+    def embed_query(self, text: str) -> list[float]:
+        return next(self.model.query_embed(text, batch_size=self.batch_size)).tolist()
+
 
 _embeddings_instance = None
 
 def get_embeddings():
     global _embeddings_instance
     if _embeddings_instance is None:
-        api_key = os.getenv("VOYAGE_API_KEY")
-        if not api_key:
-            raise ValueError(
-                "VOYAGE_API_KEY is not set in environment or backend/.env! "
-                "Please add your Voyage AI API key."
+        provider = os.getenv("EMBEDDINGS_PROVIDER", "fastembed").lower()
+        if provider == "fastembed":
+            model_name = os.getenv("FASTEMBED_MODEL", "BAAI/bge-small-en-v1.5")
+            print(f"Using FastEmbed (ONNX Runtime - {model_name})...")
+            _embeddings_instance = LocalEmbeddings(model_name)
+        else:
+            from langchain_voyageai import VoyageAIEmbeddings
+            api_key = os.getenv("VOYAGE_API_KEY")
+            model = os.getenv("VOYAGE_MODEL", "voyage-4-large")
+            print(f"Using Voyage AI Embeddings (model={model})...")
+            _embeddings_instance = VoyageAIEmbeddings(
+                voyage_api_key=api_key,
+                model=model
             )
-        model = os.getenv("VOYAGE_MODEL", "voyage-4-large")
-        print(f"Using Voyage AI Embeddings (model={model})...")
-        _embeddings_instance = VoyageAIEmbeddings(
-            voyage_api_key=api_key,
-            model=model
-        )
     return _embeddings_instance
 
 class ChatRequest(BaseModel):
@@ -215,37 +297,23 @@ async def upload_pdf(
         print("Saving file: " + safe_filename)
         file_path = os.path.join(session_upload_folder, safe_filename)
 
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        import asyncio
-        loop = asyncio.get_event_loop()
-
         def _process_file():
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+            documents = iter_processed_chunks(iter_hierarchical_chunks(file_path), safe_filename)
+            clear_bm25_cache(collection_name)
             try:
-                qclient = get_qdrant_client()
-                qclient.delete_collection(collection_name=collection_name)
-                print(f"Cleared existing Qdrant collection: {collection_name}")
-            except Exception as e:
-                print(f"Note: No existing collection to clear ({e})")
+                local_client = get_qdrant_client() if os.getenv("QDRANT_LOCAL_PATH") else None
+                _, count = index_documents(
+                    documents, collection_name, get_embeddings(), local_client, replace_local=True
+                )
+                return count
+            finally:
+                documents.close()
+                clear_bm25_cache(collection_name)
 
-            print("Partitioning PDF")
-            elements = partition_document(file_path)
-
-            print("Chunking elements")
-            chunks = chunk_document(elements)
-
-            print("Processing chunks")
-            processed_documents = process_chunks(chunks, source_name=safe_filename)
-
-            if len(processed_documents) == 0:
-                raise ValueError("No usable content could be extracted from this PDF")
-
-            print("Creating vectorstore")
-            create_vectorstore(processed_documents, collection_name=collection_name)
-            return len(processed_documents)
-
-        chunks_count = await loop.run_in_executor(None, _process_file)
+        async with _ingestion_slot:
+            chunks_count = await asyncio.to_thread(_process_file)
 
         print("Done")
         return {
@@ -300,20 +368,17 @@ async def chat(
                 detail="No document has been ingested yet. Upload a PDF first.",
             )
 
-        vectorstore = QdrantVectorStore.from_existing_collection(
-            embedding=get_embeddings(),
-            collection_name=collection_name,
-            url=os.getenv("QDRANT_URL"),
-            api_key=os.getenv("QDRANT_API_KEY"),
-        )
+        vectorstore = open_vectorstore(collection_name)
 
-        agent = StudyAgent(vectorstore=vectorstore, llm=get_llm())
+        agent = create_study_agent(vectorstore)
         result = agent.invoke(question)
 
         res = {
             "answer": result.get("answer", "No response generated."),
             "sources": result.get("sources", []),
-            "steps": result.get("steps", [])
+            "steps": result.get("steps", []),
+            "grounded": result.get("grounded", False),
+            "hallucination_verdict": result.get("hallucination_verdict", "unknown")
         }
         return res
     except HTTPException:

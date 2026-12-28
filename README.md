@@ -1,8 +1,24 @@
 # HelpMe AI - PDF Document Search & RAG System
 
-HelpMe AI is a full-stack, state-of-the-art **Retrieval-Augmented Generation (RAG)** application. It allows users to upload any PDF document, automatically builds a semantic search index, and provides an interactive chat interface to ask questions. The system answers questions using *only* the context extracted from the document and references the **exact page numbers** the information was retrieved from.
+### Conditional query rewriting
 
-Additionally, the pipeline features a **smart fallback to Cloud Vision OCR** (via Llama 3.2 Vision on Groq) for scanned PDFs and image-heavy documents, ensuring high-quality text extraction under all circumstances.
+The chat endpoint searches the original question first. For multi-part questions and weak matches, it can ask Groq for up to three additional searches using the question and vocabulary from retrieved text. It keeps the first original match, alternates between original and additional results, and removes duplicate child chunks before optional MiniLM reranking. Only retrieved document text supplies evidence for the answer.
+
+Set `ENABLE_QUERY_REWRITING=false` to disable the additional call. See [retrieval settings and the paired benchmark](examples/APP_TEST.md#query-rewriting) for the trigger rules, measurements and test commands.
+
+### Chunk reranking
+
+PDF ingestion keeps page-bounded Markdown sections as parents. Child windows contain up to 256 MiniLM WordPiece tokens with 32 tokens shared between successive windows. They can span paragraphs inside one section. Windows reset at section and page boundaries. Table rows keep their headers and form separate streams. Existing collections retain their original chunks until reindexed.
+
+The default API uses local BGE Small embeddings and returns the hybrid ranking directly. MiniLM supplies only the tokenizer for chunking. To run optional cross-encoder experiments, install the development dependencies and set `ENABLE_CROSS_ENCODER=true`. That loads the MiniLM reranker on the first query and scores up to 40 child chunks when `RETRIEVAL_TOP_K=5`.
+
+### Low-memory deployment
+
+Install `pip install -r requirements-prod.txt` for the CPU web service and run `uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1`. Set `QDRANT_URL`, `QDRANT_API_KEY` and `GROQ_API_KEY` in the service environment. Leave `QDRANT_LOCAL_PATH` unset for Qdrant Cloud. Use `EMBEDDINGS_PROVIDER=fastembed`, `FASTEMBED_MODEL=BAAI/bge-small-en-v1.5` and `ENABLE_CROSS_ENCODER=false`. The production dependencies omit PyTorch and optional Voyage AI integration.
+
+The upload handler processes one PDF at a time. It extracts Markdown in groups of eight pages and embeds up to eight children per call on one CPU thread. Font-based heading detection is the default. Set `PDF_USE_LAYOUT=true` to restore neural layout detection on larger hosts. Changing parsers can change section boundaries and table extraction. Reindex a document to apply new parsing settings. The app caches one BM25 index and up to 32 query results per process, with a ten-minute expiry checked on access.
+
+HelpMe AI is a full-stack, state-of-the-art **Retrieval-Augmented Generation (RAG)** application. It allows users to upload any PDF document, automatically builds a semantic search index, and provides an interactive chat interface to ask questions. The system answers questions using *only* the context extracted from the document and references the **exact page numbers** the information was retrieved from.
 
 ---
 
@@ -10,13 +26,10 @@ Additionally, the pipeline features a **smart fallback to Cloud Vision OCR** (vi
 
 * **Interactive Chat Interface**: A polished, responsive React single-page app (SPA) with a sliding drawer for file uploads, message history, auto-scrolling, and inline source page citations.
 * **Smart Ingestion Pipeline**:
-  * Extracted text is checked for quality. If a PDF yields insufficient text (e.g. scanned images, forms), the pipeline automatically triggers **Cloud Vision OCR**.
-  * Runs page-by-page OCR transcription using **Llama 3.2 11B Vision** via Groq API.
+  * Extracts selectable PDF text and Markdown with PyMuPDF4LLM. Scanned pages require OCR before upload.
 * **Semantic Indexing & Vector DB**:
-  * Chunks text using `RecursiveCharacterTextSplitter` from LangChain.
-  * Encodes text using Hugging Face's `sentence-transformers/all-MiniLM-L6-v2` embeddings.
-  * Persists embeddings inside a local **Chroma DB** instance.
-  * Utilizes SHA-256 deduplication to prevent indexing duplicate chunks.
+  * Indexes overlapping 256-token child windows with parent-section metadata.
+  * Encodes text with FastEmbed and persists the vectors in Qdrant.
 * **Context-Grounded Q&A**:
   * Queries are answered by **Llama 3.3 70B** via Groq, strictly constrained to the ingested context.
   * Returns distance scores and source page numbers to the frontend.
@@ -68,33 +81,22 @@ Rag_based_Project-/
 [ START: User Uploads PDF ]
           │
           ▼
-[ main.py: get_session_paths() ] ──► Creates safe user session folders
+[ main.py: upload_pdf() ] Save the file and serialize uploads per worker
           │
           ▼
-[ document_ingestion.py: partition_document() ] ──► Opens PDF & reads characters
-          │
-          ├──► (If Text Characters >= 150) ──► Keep standard text
-          │
-          └──► (If Text Characters < 150) ──► Convert PDF to PNG images
-                                                     │
-                                                     ▼
-                                            [ Groq Vision OCR ] 
-                                            Reads images & extracts text
+[ iter_markdown_pages() ] Read eight PDF pages at a time
           │
           ▼
-[ document_ingestion.py: chunk_document() ] 
-Cuts text into 1000-character blocks (with 200 character overlap)
+[ iter_hierarchical_chunks() ] Split each page into parent sections
+          │                   and child windows of 256 tokens with 32 overlap
+          ▼
+[ iter_processed_chunks() ] Attach source metadata and document-wide child indices
           │
           ▼
-[ document_ingestion.py: make_doc_id() ] 
-Generates unique IDs using SHA256 hashes to prevent duplicates
+[ index_documents() ] Embed up to eight children at a time with local BGE Small
           │
           ▼
-[ document_ingestion.py: create_vectorstore() ] 
-Sends blocks in batches of 100 to HuggingFace to get number values (Embeddings)
-          │
-          ▼
-[ SQLite-based ChromaDB ] ──► Saves text + numbers into session folder
+[ Qdrant ] Store each vector, child text and parent metadata in the session collection
           │
           ▼
 [ END: Return Success Status to Frontend ]
@@ -106,15 +108,15 @@ Sends blocks in batches of 100 to HuggingFace to get number values (Embeddings)
 [ START: User submits question ]
           │
           ▼
-[ main.py: Initialize ChromaDB for Session ]
+[ main.py: Open the Qdrant collection for this session ]
           │
           ▼
 [ agent.py: node_retrieve ] (Still learning LangGraph state machines)
           │
           ▼
 [ hybrid_retrieval.py: hybrid_retrieve() ] 
-Runs parallel searches:
-  ├──► Vector Search (Chroma) ──► Semantic / Meaning Matches
+Runs both searches:
+  ├──► Vector Search (Qdrant) ──► Semantic / Meaning Matches
   └──► Keyword Search (BM25)  ──► Exact Word Matches
           │
           ▼

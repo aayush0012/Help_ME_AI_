@@ -1,273 +1,260 @@
 import os
 import hashlib
+from itertools import islice
+from collections.abc import Iterable, Iterator
+from functools import lru_cache
+from tokenizers import Tokenizer
 import time
-import base64
-import io
-import concurrent.futures
-import shutil
-try:
-    from PIL import Image
-    import pytesseract
-    _HAS_OCR = bool(shutil.which("tesseract"))
-except ImportError:
-    _HAS_OCR = False
-
+import re
 from dotenv import load_dotenv
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_qdrant import QdrantVectorStore
 from langchain_core.documents import Document
-import pymupdf
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
-env_file = os.path.join(base_dir, ".env")
-if os.path.exists(env_file):
-    load_dotenv(dotenv_path=env_file)
-else:
-    load_dotenv()
+try:
+    import pymupdf
+    import pymupdf4llm
+except ImportError:
+    pymupdf4llm = None
 
-chunk_size_val = 1000
-chunk_overlap_val = 200
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-def _ocr_single_page(file_path, page_num, total_pages):
-    if not _HAS_OCR:
-        return None
-    num = page_num + 1
-    try:
-        with pymupdf.open(file_path) as doc:
-            page = doc[page_num]
-            pix = page.get_pixmap(dpi=130)
-            img_bytes = pix.tobytes("png")
-            del pix
-            img = Image.open(io.BytesIO(img_bytes))
 
-        text = pytesseract.image_to_string(img).strip()
-        del img
-        if text:
-            return Document(
-                page_content=text,
-                metadata={
-                    "source": os.path.basename(file_path),
-                    "page": page_num
-                }
+# The neural layout analyzer has a high per-page peak even on small PDFs.
+# Use font-based Markdown headings by default on memory-constrained hosts.
+USE_LAYOUT = os.getenv("PDF_USE_LAYOUT", "false").lower() == "true"
+if pymupdf4llm is not None:
+    pymupdf4llm.use_layout(USE_LAYOUT)
+
+PAGE_BATCH_SIZE = 8
+EMBED_BATCH_SIZE = 8
+CHILD_TOKENS = 256
+CHILD_OVERLAP = 32
+CHILD_TOKENIZER = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+@lru_cache(maxsize=1)
+def child_tokenizer() -> Tokenizer:
+    """Use the MiniLM vocabulary without model padding, truncation or special tokens."""
+    tokenizer = Tokenizer.from_pretrained(CHILD_TOKENIZER)
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    return tokenizer
+
+
+def token_windows(text: str):
+    """Yield original text and half-open token offsets within one child stream."""
+    encoded = child_tokenizer().encode(text, add_special_tokens=False)
+    offsets, words = encoded.offsets, encoded.word_ids
+    start, total = 0, len(offsets)
+    while start < total:
+        end = min(start + CHILD_TOKENS, total)
+        if end < total:
+            # Move both edges back together to avoid cutting WordPiece words.
+            for stop in range(end, start + CHILD_OVERLAP, -1):
+                next_start = stop - CHILD_OVERLAP
+                if words[stop-1] != words[stop] and words[next_start-1] != words[next_start]:
+                    end = stop
+                    break
+        left = offsets[start][0] if start else 0
+        right = offsets[end-1][1] if end < total else len(text)
+        yield text[left:right].strip(), start, end
+        if end == total:
+            break
+        start = end - CHILD_OVERLAP
+
+
+def section_streams(section: str):
+    """Group paragraphs across blank lines and keep each table row with its header."""
+    lines = section.splitlines()
+    table = [line for line in lines if line.strip().startswith("|") and line.strip().endswith("|")]
+    if len(table) >= 3:
+        for row in table[2:]:
+            if not re.match(r"^\|[\s\-:|]+\|$", row.strip()):
+                yield "table_row", "\n".join([*table[:2], row.strip()])
+        lines = [line for line in lines if line not in table]
+    narrative = "\n".join(lines).strip()
+    if len(narrative) > 25:
+        yield "text", narrative
+
+
+def iter_markdown_pages(file_path: str):
+    """Read bounded groups of pages. Source page numbers are one-based."""
+    if pymupdf4llm is None:
+        raise ImportError("Install pymupdf4llm to ingest PDFs")
+    with pymupdf.open(file_path) as pdf:
+        # Share the heading rules across batches instead of rescanning per call.
+        options = ({"use_ocr": False} if USE_LAYOUT else
+                   {"hdr_info": pymupdf4llm.IdentifyHeaders(pdf)})
+        for start in range(0, pdf.page_count, PAGE_BATCH_SIZE):
+            indices = list(range(start, min(start + PAGE_BATCH_SIZE, pdf.page_count)))
+            pages = pymupdf4llm.to_markdown(
+                pdf, pages=indices, page_chunks=True, show_progress=False, **options
             )
-    except Exception as e:
-        print(f"OCR note on page {num}: {e}")
-    return None
+            if len(pages) != len(indices):
+                raise ValueError("PDF parser returned an incomplete page batch")
+            yield from zip(range(start + 1, start + 1 + len(indices)), pages)
+            del pages
+            pymupdf.TOOLS.store_shrink(100)
 
-def partition_document(file_path):
-    if not os.path.exists(file_path):
-        raise FileNotFoundError("PDF not found at: " + file_path)
 
-    print("Loading file with PyMuPDF: " + file_path)
-    start = time.time()
-    elements = []
-    scanned_pages = []
-
-    try:
-        with pymupdf.open(file_path) as doc:
-            total_pages = len(doc)
-            for page_num in range(total_pages):
-                page = doc[page_num]
-                text = page.get_text("text").strip()
-                # If page has extractable digital text (>= 20 chars), use it directly
-                if len(text) >= 20:
-                    elements.append(
-                        Document(
-                            page_content=text,
-                            metadata={
-                                "source": os.path.basename(file_path),
-                                "page": page_num
-                            }
-                        )
-                    )
-                else:
-                    # Only queue for OCR if page contains actual embedded images
-                    images = page.get_images()
-                    if images and len(images) > 0:
-                        scanned_pages.append((page_num, text))
-                    elif text:
-                        # Short text on page without images
-                        elements.append(
-                            Document(
-                                page_content=text,
-                                metadata={
-                                    "source": os.path.basename(file_path),
-                                    "page": page_num
-                                }
-                            )
-                        )
-    except Exception as e:
-        raise RuntimeError("Failed to read PDF with PyMuPDF: " + str(e))
-
-    print(f"PyMuPDF initial pass: {len(elements)} digital text pages, {len(scanned_pages)} image-heavy pages.")
-
-    # Run parallel OCR only on truly scanned/image-heavy pages if OCR binary exists
-    if scanned_pages:
-        if _HAS_OCR:
-            print(f"Running OCR on {len(scanned_pages)} scanned pages...")
-            max_workers = min(4, len(scanned_pages))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
-                    executor.submit(_ocr_single_page, file_path, p, total_pages): (p, fallback_text)
-                    for p, fallback_text in scanned_pages
-                }
-                for future in concurrent.futures.as_completed(futures):
-                    p, fallback_text = futures[future]
-                    try:
-                        res = future.result()
-                        if res and len(res.page_content.strip()) > 10:
-                            elements.append(res)
-                        elif fallback_text:
-                            elements.append(
-                                Document(
-                                    page_content=fallback_text,
-                                    metadata={
-                                        "source": os.path.basename(file_path),
-                                        "page": p
-                                    }
-                                )
-                            )
-                    except Exception as ex:
-                        print(f"OCR error on page {p + 1}: {ex}")
-                        if fallback_text:
-                            elements.append(
-                                Document(
-                                    page_content=fallback_text,
-                                    metadata={
-                                        "source": os.path.basename(file_path),
-                                        "page": p
-                                    }
-                                )
-                            )
-        else:
-            print("Tesseract binary not installed on host, skipping OCR pass.")
-            for p, fallback_text in scanned_pages:
-                if fallback_text and len(fallback_text.strip()) > 0:
-                    elements.append(
-                        Document(
-                            page_content=fallback_text,
-                            metadata={
-                                "source": os.path.basename(file_path),
-                                "page": p
-                            }
-                        )
-                    )
-
-    # Sort all pages back into their original sequential order
-    elements.sort(key=lambda d: d.metadata.get("page", 0))
-
-    elapsed = time.time() - start
-    print(f"Ingestion completed in {round(elapsed, 1)}s. Total pages loaded: {len(elements)}")
-    return elements
-
-def chunk_document(elements):
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size_val,
-        chunk_overlap=chunk_overlap_val
-    )
-    chunks = text_splitter.split_documents(elements)
-    return chunks
-
-def process_chunks(chunks, source_name):
-    documents = []
-    print("Total chunks: " + str(len(chunks)))
-
-    for i in range(len(chunks)):
-        chunk = chunks[i]
-        page = chunk.metadata.get("page", 0) + 1
-        
-        txt = chunk.page_content
-        cleaned = txt.strip()
-        if len(cleaned) < 10:
-            print("Skipping empty chunk " + str(i))
+def iter_hierarchical_chunks(file_path: str) -> Iterator[Document]:
+    """Keep page-bounded parent sections and stream child windows in source order."""
+    source = os.path.basename(file_path)
+    child_counter = 0
+    for page_no, page_obj in iter_markdown_pages(file_path):
+        raw_text = page_obj.get("text", "").strip()
+        if not raw_text or len(raw_text) < 15:
             continue
 
-        doc = Document(
-            page_content=chunk.page_content,
-            metadata={
-                "source": source_name,
-                "pages": str(page),
-                "chunk_index": i,
-            },
+        # Split page by Markdown headers (#, ##, ###) while preserving section hierarchy
+        section_splits = re.split(r"\n(?=#{1,3}\s+)", raw_text)
+
+        for s_idx, sec_text in enumerate(section_splits):
+            sec_text = sec_text.strip()
+            if not sec_text:
+                continue
+
+            parent_id = f"{source}::p{page_no}::sec{s_idx}"
+
+            # Extract any section headings
+            headings = re.findall(r"^#{1,3}\s+(.+)$", sec_text, re.MULTILINE)
+
+            for stream, (kind, text) in enumerate(section_streams(sec_text)):
+                for content, start_token, end_token in token_windows(text):
+                    child_counter += 1
+                    yield Document(page_content=content, metadata={
+                        "source": source,
+                        "pages": str(page_no),
+                        "parent_id": parent_id,
+                        "parent_content": sec_text,
+                        "chunk_index": child_counter,
+                        "headings": headings,
+                        "is_child": True,
+                        "child_type": kind,
+                        "is_prechunked": True,
+                        "stream_index": stream,
+                        "token_start": start_token,
+                        "token_end": end_token,
+                    })
+
+
+def create_hierarchical_chunks(file_path: str) -> list[Document]:
+    """List interface for callers that need random access to all chunks."""
+    return list(iter_hierarchical_chunks(file_path))
+
+
+def partition_document(file_path: str) -> list[Document]:
+    """Primary document partitioner using PyMuPDF4LLM and Hierarchical Chunking."""
+    return create_hierarchical_chunks(file_path)
+
+
+def chunk_document(elements: list[Document], chunk_size: int = None, chunk_overlap: int = None) -> list[Document]:
+    """Retains pre-chunked hierarchical child documents."""
+    if not elements:
+        return []
+    if any(doc.metadata.get("is_prechunked") for doc in elements):
+        return elements
+    return elements
+
+
+def iter_processed_chunks(chunks: Iterable[Document], source_name: str) -> Iterator[Document]:
+    """Standardizes chunk metadata ensuring parent_content and exact page citations are preserved."""
+    for i, c in enumerate(chunks):
+        if len(c.page_content.strip()) >= 10:
+            meta = dict(c.metadata)
+            meta["source"] = source_name
+            meta["chunk_index"] = i
+            if "pages" not in meta:
+                meta["pages"] = str(meta.get("page", 0) + 1)
+            yield Document(page_content=c.page_content, metadata=meta)
+
+
+def process_chunks(chunks: list[Document], source_name: str) -> list[Document]:
+    return list(iter_processed_chunks(chunks or [], source_name))
+
+
+def iter_batches(documents: Iterable[Document]) -> Iterator[list[Document]]:
+    stream = iter(documents)
+    while batch := list(islice(stream, EMBED_BATCH_SIZE)):
+        yield batch
+
+
+def make_doc_id(doc: Document) -> str:
+    key = f"{doc.metadata.get('source')}::chunk_{doc.metadata.get('chunk_index')}::{doc.page_content}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def create_vectorstore(documents: Iterable[Document], collection_name: str = "rag_default"):
+    """Compatibility interface for evaluation and local scripts."""
+    from main import get_embeddings, get_qdrant_client
+    local_client = get_qdrant_client() if os.getenv("QDRANT_LOCAL_PATH") else None
+    store, _ = index_documents(documents, collection_name, get_embeddings(), local_client)
+    return store
+
+
+def index_documents(documents: Iterable[Document], collection_name: str, embeddings,
+                    local_client=None, *, replace_local=False):
+    """Use the running API's model and client, regardless of how Uvicorn imported it."""
+    qdrant_url, qdrant_api_key = os.getenv("QDRANT_URL"), os.getenv("QDRANT_API_KEY")
+    collection_name = collection_name or "rag_default"
+    batches = iter_batches(documents)
+    first = next(batches, None)
+    if not first:
+        raise ValueError("No usable content could be extracted from this PDF")
+
+    def _retry(action, desc):
+        for attempt in range(6):
+            try:
+                return action()
+            except Exception as ex:
+                if attempt == 5:
+                    raise
+                err = str(ex).lower()
+                if any(w in err for w in ("rate", "429", "ratelimit")):
+                    wait = 25 * (attempt + 1)
+                    print(f"  [RateLimit] Rate limit hit ({desc}). Waiting {wait}s (attempt {attempt+1}/6)...")
+                    time.sleep(wait)
+                else:
+                    print(f"  Retry {desc} (attempt {attempt+1}) after error: {ex}")
+                    time.sleep(5)
+
+    if local_client is not None:
+        from qdrant_client.models import VectorParams, Distance
+        client = local_client
+        if client.collection_exists(collection_name):
+            if not replace_local:
+                raise ValueError("Use a fresh collection for local ingestion")
+            client.delete_collection(collection_name)
+        client.create_collection(collection_name, vectors_config=VectorParams(
+            size=len(embeddings.embed_query("dimension")), distance=Distance.COSINE))
+        vs = QdrantVectorStore(client=client, collection_name=collection_name, embedding=embeddings)
+        vs.add_documents(documents=first)
+    else:
+        vs = _retry(
+            lambda: QdrantVectorStore.from_documents(
+                documents=first, embedding=embeddings,
+                url=qdrant_url, api_key=qdrant_api_key,
+                collection_name=collection_name, force_recreate=True,
+            ),
+            "initial batch",
         )
-        documents.append(doc)
+    total = len(first)
+    for batch in batches:
+        # Reuse IDs so a retried upload cannot duplicate points.
+        ids = [make_doc_id(doc)[:32] for doc in batch]
+        _retry(lambda: vs.add_documents(documents=batch, ids=ids), f"offset {total}")
+        total += len(batch)
+    return vs, total
 
-    print("Processed docs: " + str(len(documents)))
-    return documents
-
-def make_doc_id(doc):
-    source = doc.metadata.get("source")
-    idx = doc.metadata.get("chunk_index")
-    txt = doc.page_content
-    key = str(source) + "::chunk_" + str(idx) + "::" + txt
-    hashed = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    return hashed
-
-def create_vectorstore(documents, collection_name=None):
-    from main import get_embeddings
-    embeddings = get_embeddings()
-
-    qdrant_url = os.getenv("QDRANT_URL")
-    qdrant_api_key = os.getenv("QDRANT_API_KEY")
-
-    if collection_name is None:
-        collection_name = "rag_default"
-
-    total = len(documents)
-    batch_size = 100
-    print("Inserting " + str(total) + " documents in batches of " + str(batch_size) + "...")
-
-    # Create vectorstore with first batch
-    first_end = min(batch_size, total)
-    vectorstore = QdrantVectorStore.from_documents(
-        documents=documents[:first_end],
-        embedding=embeddings,
-        url=qdrant_url,
-        api_key=qdrant_api_key,
-        collection_name=collection_name,
-    )
-    print("  Inserted " + str(first_end) + "/" + str(total))
-
-    # Add remaining batches
-    for i in range(batch_size, total, batch_size):
-        start = i
-        end = i + batch_size
-        if end > total:
-            end = total
-
-        batch_docs = []
-        for j in range(start, end):
-            batch_docs.append(documents[j])
-
-        vectorstore.add_documents(documents=batch_docs)
-        print("  Inserted " + str(end) + "/" + str(total))
-
-    return vectorstore
 
 if __name__ == "__main__":
-    file_path = os.path.join("docs", "rag.pdf")
-    source_name = os.path.basename(file_path)
-
+    file_path = os.path.join("docs", "testing_2.pdf")
+    if not os.path.exists(file_path):
+        file_path = os.path.join("Help_ME_AI_", "docs", "testing_2.pdf")
     try:
-        print("Loading PDF...")
         elements = partition_document(file_path)
-
-        print("Creating chunks...")
         chunks = chunk_document(elements)
-
-        print("Processing chunks...")
-        processed_documents = process_chunks(chunks, source_name)
-
-        if len(processed_documents) == 0:
-            print("No documents produced from this PDF.")
-        else:
-            print("Generating embeddings and storing vectors...")
-            vectorstore = create_vectorstore(processed_documents)
-            print("Ingestion completed")
-
-    except FileNotFoundError as e:
-        print(e)
-    except RuntimeError as e:
-        print(e)
+        docs = process_chunks(chunks, os.path.basename(file_path))
+        print(f"Successfully processed {len(docs)} child documents with parent context metadata.")
     except Exception as e:
-        print(e)
+        print(f"Error during ingestion test: {e}")
