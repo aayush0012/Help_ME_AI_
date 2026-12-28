@@ -1,6 +1,9 @@
 .git
 .gitignore
 .venv
+.env
+**/.env
+**/.env.*
 .vscode
 __pycache__
 node_modules

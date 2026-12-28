@@ -131,6 +131,7 @@ def health_check():
         content={
             "status": "ok",
             "ready": _backend_ready,
+            "pdf_parser": "pymupdf4llm",
             "message": "HelpMe AI backend is alive and ready" if _backend_ready else "Backend is warming up..."
         },
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"}

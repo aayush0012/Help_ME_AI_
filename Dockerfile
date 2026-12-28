@@ -7,16 +7,15 @@ COPY frontend/ ./
 RUN npm run build
 
 # --- Stage 2: Build the FastAPI Backend & Runtime ---
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 # Prevent python from writing pyc files and buffering stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install system packages including Tesseract OCR for scanned PDF ingestion
+# Native runtime libraries for PDF extraction and ONNX inference.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    tesseract-ocr \
-    libtesseract-dev \
+    libstdc++6 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Set up a non-root user (good security practice and standard on PaaS)
@@ -28,8 +27,8 @@ ENV HOME=/home/user \
 WORKDIR $HOME/app
 
 # Copy requirements and install dependencies
-COPY --chown=user requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+COPY --chown=user requirements-prod.txt .
+RUN python -m pip install --no-cache-dir --user -r requirements-prod.txt && python -m pip check
 
 # Copy built frontend static assets from Stage 1
 COPY --from=frontend-builder --chown=user /app/frontend/dist ./frontend/dist
@@ -38,6 +37,9 @@ COPY --from=frontend-builder --chown=user /app/frontend/dist ./frontend/dist
 COPY --chown=user backend/ ./backend/
 
 WORKDIR $HOME/app/backend
+
+# Exercise the actual parser inside the final image, without keys or model downloads.
+RUN python -c "import main" && python -m unittest discover -s tests -p test_pdf_parser.py -v
 
 # Create uploads directory inside backend
 RUN mkdir -p uploads

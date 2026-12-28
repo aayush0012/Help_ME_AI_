@@ -15,8 +15,8 @@ requests
 httpx
 pydantic
 typing-extensions
-pymupdf
-pymupdf4llm
+pymupdf==2.0
+pymupdf4llm==2.0
 tokenizers
 rank-bm25
 langgraph

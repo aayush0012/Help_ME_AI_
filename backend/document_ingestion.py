@@ -10,11 +10,9 @@ from dotenv import load_dotenv
 from langchain_qdrant import QdrantVectorStore
 from langchain_core.documents import Document
 
-try:
-    import pymupdf
-    import pymupdf4llm
-except ImportError:
-    pymupdf4llm = None
+# PDF parsing is required. Let import errors surface at startup with their original cause.
+import pymupdf
+import pymupdf4llm
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -22,8 +20,7 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # The neural layout analyzer has a high per-page peak even on small PDFs.
 # Use font-based Markdown headings by default on memory-constrained hosts.
 USE_LAYOUT = os.getenv("PDF_USE_LAYOUT", "false").lower() == "true"
-if pymupdf4llm is not None:
-    pymupdf4llm.use_layout(USE_LAYOUT)
+pymupdf4llm.use_layout(USE_LAYOUT)
 
 PAGE_BATCH_SIZE = 8
 EMBED_BATCH_SIZE = 8
@@ -79,8 +76,6 @@ def section_streams(section: str):
 
 def iter_markdown_pages(file_path: str):
     """Read bounded groups of pages. Source page numbers are one-based."""
-    if pymupdf4llm is None:
-        raise ImportError("Install pymupdf4llm to ingest PDFs")
     with pymupdf.open(file_path) as pdf:
         # Share the heading rules across batches instead of rescanning per call.
         options = ({"use_ocr": False} if USE_LAYOUT else
